@@ -7,6 +7,8 @@ RamFlow is a Rust service for Linux that measures how long the foreground applic
 
 [Study and raw measurements](docs/evidence/2026-11-26-cgroup-scaling/README.md) · [Automated tests](https://github.com/homesweetlove/RamFlow_Linux/actions/workflows/ci.yml) · [Design notes in Korean](docs/DESIGN.ko.md)
 
+[Compare Chrome latency and background throughput across 8 configurations](https://homesweetlove.github.io/work.html#ramflow-linux)
+
 ## How the controller chooses a target
 
 1. Read runtime and run-queue delay from `/proc/<pid>/schedstat`. When the foreground is known, high CPU usage alone does not trigger intervention.

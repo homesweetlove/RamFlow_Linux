@@ -7,6 +7,8 @@ RamFlow는 포그라운드 프로그램의 CPU 실행 대기 시간을 측정하
 
 [실험 보고서와 원자료](docs/evidence/2026-11-26-cgroup-scaling/README.md) · [자동 테스트](https://github.com/homesweetlove/RamFlow_Linux/actions/workflows/ci.yml) · [설계 문서](docs/DESIGN.ko.md)
 
+[8개 환경의 Chrome 지연과 백그라운드 처리량 비교하기](https://homesweetlove.github.io/work.html#ramflow-linux)
+
 ## 제어 범위를 정하는 방법
 
 1. `/proc/<pid>/schedstat`에서 실행 시간과 대기 시간을 읽습니다. 포그라운드를 식별할 수 있다면 CPU 사용률이 높아도 실행 대기가 짧을 때는 개입하지 않습니다.
