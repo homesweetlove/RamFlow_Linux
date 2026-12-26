@@ -3,32 +3,16 @@
 [![English](https://img.shields.io/badge/Language-English-2F81F7)](README.md)
 [![한국어](https://img.shields.io/badge/언어-한국어-2F81F7)](README.ko.md)
 
-A **foreground-first resource orchestrator** for Linux — the Linux counterpart of
-[RamFlow for Windows](https://github.com/homesweetlove/RamFlow), redesigned around what Linux actually offers.
+RamFlow is a Rust service for Linux that measures how long the foreground application waits for a CPU. Under contention it lowers the priority of selected background jobs, then restores their priorities when the pressure clears or the change does not help. See also [RamFlow for Windows](https://github.com/homesweetlove/RamFlow_Windows).
 
-> It does not "free RAM". Linux already uses spare memory as cache, and forcing it out only makes things slower.
-> RamFlow decides **who gets the CPU first** — and only when somebody is actually being hurt.
+[Study and raw measurements](docs/evidence/2026-11-26-cgroup-scaling/README.md) · [Automated tests](https://github.com/homesweetlove/RamFlow_Linux/actions/workflows/ci.yml) · [Design notes in Korean](docs/DESIGN.ko.md)
 
-## The idea: find the victim first, then the culprit
+## How the controller chooses a target
 
-Most tools lower priorities when the *machine* is busy. A busy machine is not a problem; a program you are
-working in that is **waiting for a CPU** is. RamFlow therefore works backwards:
-
-1. **Victim first.** Every sample it measures how much of the CPU time the foreground program *wanted* it spent
-   *waiting in the run queue* (`/proc/<pid>/schedstat`). A 100 % busy machine with a calm foreground is left alone.
-2. **Then the culprit.** Only when the victim suffers does it look for who to slow down: the jobs you listed
-   (`yield`) — or, with `auto = true`, **any process that has been hogging a core**, no list needed.
-3. **Graded, with feedback.** It starts gently (nice 10), steps up (15, 19) while the victim keeps suffering,
-   steps back down when the suffering is gone (so background jobs get as much CPU as they can), and releases
-   everything when the foreground goes quiet.
-4. **It checks its own work.** If, at the strongest step, the victim's waiting did not drop, the action did nothing
-   useful: RamFlow **puts everything back, says so, and pauses** instead of keeping a pointless change.
-5. **It knows how Linux really schedules.** With scheduler *autogroups* (default on desktop kernels) the CPU is
-   shared per login session, so lowering one process of another session barely helps. RamFlow lowers the **whole
-   session** of a culprit instead — but only if no protected program lives in that session.
-
-I have not done a literature search, so I do not claim nobody has ever combined these; I only know of no tool
-that does. What I can show is that it works — see [the measurements](#does-it-actually-help).
+1. Read runtime and run-queue delay from `/proc/<pid>/schedstat`. When the foreground is known, high CPU usage alone does not trigger intervention.
+2. Consider the jobs listed under `yield`. With `auto = true`, also look for processes that sustain high CPU usage.
+3. Choose task-level control when an active CPU cgroup overrides autogroup scheduling. Only use session-level control for a separate session that contains no protected processes.
+4. Adjust nice values in steps of 10, 15 and 19. If the strongest intervention does not reduce waiting time, restore the original priorities and pause.
 
 ## Install
 
@@ -154,12 +138,9 @@ Release build, 2-core / 8 GB Linux box:
 
 ## Verification
 
-`cargo test` runs 131 tests: 111 unit tests (controller, engine against a fake operating system, journal
-format and crash windows, a fake `/proc` tree) and 20 tests with **real processes and the real binary** — all
-threads lowered and restored, a real session lowered and restored, crash recovery from the journal alone,
-a busy machine without a victim left alone, the foreground never touched, a user-reniced thread left alone,
-automatic hog detection, restore on `SIGTERM`, recovery after `kill -9`, dry-run changing nothing. They were
-repeated 5 times without a failure. `cargo fmt --check` and `clippy -D warnings` are clean.
+[CI at b742fce](https://github.com/homesweetlove/RamFlow_Linux/actions/runs/45751477829) passed 149 tests (129 + 10 + 10) on each of Ubuntu 24.04 x86-64 and ARM64 with `cargo test --release`. Both runners passed `cargo fmt --check` and Clippy. The optional Chrome benchmark was skipped in this run.
+
+Coverage includes CPU cgroup detection, session selection, per-thread restoration, journal recovery after a crash, preserving user changes to priorities and dry-run behavior.
 
 ## Limitations
 
@@ -168,8 +149,8 @@ repeated 5 times without a failure. `cargo fmt --check` and `clippy -D warnings`
   and cannot tell which program you are working in; `auto` and `trim_idle` stay off.
 - Lowering a whole session also slows its other members (a shell in that session, say). Sessions that contain
   protected programs are never lowered as a whole.
-- Only nice/autogroup priorities are used; no cgroup `cpu.weight`, no efficiency-core placement, no pagefile logic.
-- Tested on x86_64, kernel 6.18 only. The unit file is syntax-checked but was not booted under a real systemd here.
+- RamFlow detects CPU cgroups to select a scope. It changes nice/autogroup priorities and leaves `cpu.weight`, core placement and swap configuration untouched.
+- The original two-core benchmark used x86-64 and kernel 6.18. The later Chrome study used a Hyper-V VM with kernel 6.8. ARM64 coverage is limited to CI. The unit file is syntax-checked but was not booted under a real systemd here.
 - `process_madvise` was verified to succeed on a real process, but this machine has no swap, so actual RAM reduction was not observed.
 
 Design notes (Korean): [docs/DESIGN.ko.md](docs/DESIGN.ko.md)
