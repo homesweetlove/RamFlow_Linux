@@ -1,161 +1,146 @@
 # RamFlow for Linux
 
+[![Rust](https://img.shields.io/badge/Rust-1.80%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![Linux](https://img.shields.io/badge/Linux-x86__64%20%7C%20ARM64-FCC624?logo=linux&logoColor=black)](https://github.com/homesweetlove/RamFlow_Linux/actions/workflows/ci.yml)
+[![cgroups](https://img.shields.io/badge/cgroups-v2%20aware-0db7ed)](docs/evidence/2026-11-26-cgroup-scaling/README.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/homesweetlove/RamFlow_Linux/actions/workflows/ci.yml/badge.svg)](https://github.com/homesweetlove/RamFlow_Linux/actions/workflows/ci.yml)
 [![English](https://img.shields.io/badge/Language-English-2F81F7)](README.md)
-[![한국어](https://img.shields.io/badge/언어-한국어-2F81F7)](README.ko.md)
+[![한국어](https://img.shields.io/badge/%EC%96%B8%EC%96%B4-%ED%95%9C%EA%B5%AD%EC%96%B4-2F81F7)](README.ko.md)
 
-RamFlow is a Rust service for Linux that measures how long the foreground application waits for a CPU. Under contention it lowers the priority of selected background jobs, then restores their priorities when the pressure clears or the change does not help. See also [RamFlow for Windows](https://github.com/homesweetlove/RamFlow_Windows).
+RamFlow is a zero-dependency Rust daemon that measures how long the foreground process waits for a CPU, lowers the nice priority of selected background work only while that wait is real, and journals every change so it can restore the original values.
 
-[Study and raw measurements](docs/evidence/2026-11-26-cgroup-scaling/README.md) · [Automated tests](https://github.com/homesweetlove/RamFlow_Linux/actions/workflows/ci.yml) · [Design notes in Korean](docs/DESIGN.ko.md)
+[8-environment Chrome study](docs/evidence/2026-11-26-cgroup-scaling/README.md) · [raw archive](docs/evidence/2026-11-26-cgroup-scaling/ramflow-full-study.tar.gz) · [interactive comparison](https://homesweetlove.github.io/work.html#ramflow-linux) · [design notes (Korean)](docs/DESIGN.ko.md) · [Windows sibling](https://github.com/homesweetlove/RamFlow_Windows)
 
-[Compare Chrome latency and background throughput across 8 configurations](https://homesweetlove.github.io/work.html#ramflow-linux)
+## Problem & Design
 
-## How the controller chooses a target
+On a contended Linux desktop the program you are using can spend a large fraction of its time waiting on the run queue. `nice` on a single PID often does nothing useful: with scheduler autogroups, CPU is first split across sessions, so lowering one process inside another session barely changes that session's share. Blindly lowering everything also slows shells, SSH, and the foreground itself.
 
-1. Read runtime and run-queue delay from `/proc/<pid>/schedstat`. When the foreground is known, high CPU usage alone does not trigger intervention.
-2. Consider the jobs listed under `yield`. With `auto = true`, also look for processes that sustain high CPU usage.
-3. Choose task-level control when an active CPU cgroup overrides autogroup scheduling. Only use session-level control for a separate session that contains no protected processes.
-4. Adjust nice values in steps of 10, 15 and 19. If the strongest intervention does not reduce waiting time, restore the original priorities and pause.
+RamFlow treats this as a reversible control loop:
 
-## Install
+1. **Monitor.** Read run time and run-queue delay from `/proc/<pid>/schedstat`. High CPU use alone does not trigger intervention when the foreground is known. If the foreground cannot be identified, the daemon falls back to the machine-wide CPU stall rate from PSI.
+2. **Classify.** Targets come from the `yield` list and, when `auto = true`, from processes that sustain high CPU. Scope depends on cgroup context: if an active CPU cgroup overrides autogroup, control stays at task level; otherwise a separate session with no protected members can be lowered as a whole via `/proc/<pid>/autogroup`.
+3. **Adjust.** Nice values move on the ladder `5 → 10 → 15 → 19`, capped by `nice_target` (default 19). Engagement starts at nice 10. Linux stores nice **per thread**, so every thread of a job is updated.
+4. **Restore.** Original values are written to disk **before** any change. Priorities come back when the wait clears, the user switches to a lowered job, `SIGTERM` arrives, or the strongest step fails to reduce waiting. After a crash, the next start or `ramflow restore` replays the journal. A value the user changed in the meantime is left alone.
+
+Memory pressure never lowers priority. Optional `trim_idle` (off by default) can ask the kernel to reclaim idle anonymous memory of large, long-idle user apps under critical memory pressure (`process_madvise(MADV_PAGEOUT)`, Linux 5.10+).
+
+```mermaid
+flowchart LR
+    mon["1. Monitor<br/>schedstat wait, PSI, foreground"]
+    idle["No wait: change nothing"]
+    cls["2. Classify<br/>yield / auto, CPU cgroup vs autogroup"]
+    adj["3. Adjust<br/>task or session nice 5/10/15/19"]
+    rest["4. Restore<br/>journal replay on clear, fail, stop, crash"]
+
+    mon -->|wait below threshold| idle
+    idle --> mon
+    mon -->|foreground waiting| cls
+    cls --> adj
+    adj -->|wait drops| rest
+    adj -->|no effect at max nice| rest
+    rest --> mon
+```
+
+## Benchmark Results
+
+Headline numbers are from the 2026-11-26 cgroup-aware Chrome study. They were recomputed from the raw archive in this repository: nearest-rank p95 per trial, median of 20 block p95 values, reduction = `100 × (1 − median(auto) / median(off))`.
+
+Protocol: one Hyper-V Ubuntu VM, Linux `6.8.0-151-generic`, Chrome `158.0.8127.88`, Node `v22.23.5`, RamFlow 0.2.0 at research revision [`b36c432`](https://github.com/homesweetlove/RamFlow_Linux/tree/b36c4321fe85ad47d2bf3038e86216ea62a8ff04). Eight environments = `{2,4,6,8}` vCPUs × `{non-root user-session CPU cgroup, root cgroup}`. Synthetic SHA-256 load at 4 background processes per vCPU, 2 threads each. Arms: `off`, `auto_group`, `auto_task`, `auto`. 20 randomized paired blocks per environment, 30 search + 30 sort measurements per arm per block. Totals: 160 blocks, 640 arm executions, **38,400** operation measurements.
+
+| vCPU | cgroup | Search p95 off → auto | Search reduction (95% CI) | Sort p95 off → auto | Sort reduction (95% CI) | Background throughput |
+|---:|---|---:|---:|---:|---:|---:|
+| 2 | non-root | 321.4 → 51.3 ms | 84.0% [83.1, 86.1] | 326.9 → 48.1 ms | 85.3% [82.8, 86.4] | −7.3% |
+| 2 | root | 386.6 → 51.4 ms | 86.7% [85.3, 88.5] | 372.9 → 49.7 ms | 86.7% [85.2, 87.3] | −9.6% |
+| 4 | non-root | 334.9 → 54.5 ms | 83.7% [82.9, 85.5] | 340.6 → 55.9 ms | 83.6% [82.6, 84.3] | −4.0% |
+| 4 | root | 472.3 → 62.9 ms | 86.7% [83.0, 88.7] | 446.0 → 60.7 ms | 86.4% [84.3, 88.7] | −5.2% |
+| 6 | non-root | 391.4 → 61.5 ms | 84.3% [83.6, 84.8] | 386.0 → 63.5 ms | 83.5% [82.5, 84.2] | −1.3% |
+| 6 | root | 435.3 → 63.8 ms | 85.3% [84.0, 86.1] | 418.0 → 64.8 ms | 84.5% [83.2, 85.5] | −3.9% |
+| 8 | non-root | 423.7 → 64.6 ms | 84.8% [84.2, 85.6] | 411.2 → 67.4 ms | 83.6% [83.0, 84.4] | −1.3% |
+| 8 | root | 494.3 → 66.9 ms | 86.5% [84.4, 88.0] | 473.8 → 65.1 ms | 86.3% [84.6, 88.7] | −0.8% |
+
+Across the eight environments, `auto` cut search p95 by **83.7–86.7%** and sort p95 by **83.5–86.7%**, at a background-throughput cost of **0.8–9.6%**. All 640 raw trial records have empty error lists. All 480 active trials restored priorities and removed the journal.
+
+Scope selection matched the cgroup context: `auto` withdrew **0/80** times in both contexts; forced `auto_group` withdrew **80/80** on the non-root CPU cgroup; forced `auto_task` withdrew **80/80** on the root cgroup. That supports choosing scope from cgroup context. It is not evidence that RamFlow beats every external scheduler.
+
+Paired percentile bootstrap CIs: 50,000 resamples of the 20 block indices, `NumPy default_rng(20261126)`, reset independently for each environment and metric.
+
+Raw data and protocol: [study README](docs/evidence/2026-11-26-cgroup-scaling/README.md), [ramflow-full-study.tar.gz](docs/evidence/2026-11-26-cgroup-scaling/ramflow-full-study.tar.gz) (SHA-256 `558d9274cb3d3628688eb8ff37ea86f80b28a5a9428340c9701b93ddbe41092d`). Reproduce with `bench/chrome-study/study.py` at the tested revision, in a disposable VM.
+
+Limits of this table: single host, synthetic load, headless Chrome dashboard, no independent hardware replication, no fixed-load sweep, no external scheduler baseline. Block-level CIs describe within-environment variability. Earlier 2-core Chrome and synthetic latency runs are documented in [docs/REAL_CHROME_STUDY.ko.md](docs/REAL_CHROME_STUDY.ko.md) and [docs/evidence/2026-11-18-v0.2-effect/](docs/evidence/2026-11-18-v0.2-effect/).
+
+## Quickstart
+
+Needs Rust 1.80+ (`rust-version` in [Cargo.toml](Cargo.toml)). The crate has no third-party dependencies.
 
 ```bash
 git clone https://github.com/homesweetlove/RamFlow_Linux && cd RamFlow_Linux
 cargo build --release
-sudo ./install.sh            # add --enable to start the service right away
-ramflow doctor               # shows which features work on this machine
+sudo ./install.sh            # add --enable to start the service immediately
+ramflow doctor               # reports which features this machine supports
 ```
 
-Uninstall: `sudo ./uninstall.sh [--purge]` (stopping the service restores everything first).
-
-## Use
+`install.sh` builds the release binary if needed, installs `/usr/local/bin/ramflow`, writes `/etc/ramflow/ramflow.conf` from [packaging/ramflow.conf.example](packaging/ramflow.conf.example) when no config exists, and installs [packaging/ramflow.service](packaging/ramflow.service). The installed config stays in dry-run. Uninstall with `sudo ./uninstall.sh [--purge]`; stopping the service restores priorities first.
 
 ```bash
-ramflow blame                # measure 3 s: who is waiting, who is hogging, what RamFlow would do
-ramflow status               # one-shot view of memory / CPU pressure
+ramflow blame                # sample 3 s: who is waiting, who is hogging
+ramflow blame --secs 5       # same, 1–30 s
+ramflow status               # one-shot memory / CPU pressure
 ramflow doctor               # feature check
-ramflow run                  # watch in dry-run mode: reports, changes nothing
-sudo ramflow run --apply     # actually apply
-sudo ramflow restore         # undo anything a crashed run left behind
+ramflow run                  # dry-run watch: reports, changes nothing
+sudo ramflow run --apply     # apply priority changes
+sudo ramflow restore         # replay the journal after a crash
+ramflow version
 ```
 
-`/etc/ramflow/ramflow.conf` ([full example](packaging/ramflow.conf.example)):
+`run` and `restore` also accept `--config <file>` and `--state-dir <dir>`. `run` accepts `--once`. Default config path: `/etc/ramflow/ramflow.conf`. Default journal directory: `/var/lib/ramflow` as root, otherwise `$XDG_STATE_HOME/ramflow` or `~/.local/state/ramflow`.
+
+Minimal config (full commented file: [packaging/ramflow.conf.example](packaging/ramflow.conf.example)):
 
 ```ini
-dry_run = true                  # watch the log first
-auto = true                     # find CPU hogs by itself (needs to know the foreground)
-yield = /usr/bin/ffmpeg         # …and/or name jobs that may always yield
+dry_run = true                  # default: observe only
+auto = false                    # default: off; needs a known foreground
+yield = /usr/bin/ffmpeg         # and/or name jobs that may yield
 protect = comm:obs              # never touch these
-foreground_cmd = hyprctl activewindow -j | jq .pid   # Wayland: print the focused window's pid
+foreground_cmd = hyprctl activewindow -j | jq .pid   # Wayland: print focused pid
 ```
 
-On X11 the foreground is found automatically (`xprop`). On Wayland, give `foreground_cmd` a command that prints
-the focused window's pid. If the foreground is unknown, RamFlow still works with the `yield` list, judging by the
-machine-wide CPU stall rate (PSI) instead; `auto` needs a known foreground and stays off without one.
+X11 foreground detection uses `xprop`. On Wayland, set `foreground_cmd` to a command that prints the focused window's pid. Without a known foreground, `yield` still works using machine-wide CPU PSI; `auto` and `trim_idle` stay off.
 
-## Safety rules
+Other keys that match the current parser include `interval_ms` (default 2000), `nice_target` (default 19), `use_autogroup` (default true), `autogroup_cgroup_guard` (default true), `auto_hog_cpu` (35), `auto_hog_cpu_busy` (15), and `trim_idle` (false).
+
+## Safety / Reversibility
 
 | Situation | Behavior |
 |---|---|
-| First start | Dry-run. Needs `--apply` or `dry_run = false` to change anything |
-| Nobody is suffering | Nothing is touched, however busy the machine is |
-| Before a change | Original value is written to disk atomically **first**; if that fails, nothing is changed |
-| Foreground app | Its process, everything it spawned, same-named peers — and any session they live in — are never lowered |
-| A session shared with a protected program (sshd, the shell you work in, …) | The session is not lowered as a whole; only the single process is |
-| User switches to a lowered job | Restored immediately, even while the machine is still busy |
-| Lowering did not help | Everything is put back, an event is logged, and RamFlow pauses before trying again |
+| First start | Dry-run. `--apply` or `dry_run = false` is required to change anything |
+| Foreground is not waiting | Nothing is touched, however busy the machine is |
+| Before a change | Original value is written to the journal atomically **first**; if that fails, nothing is changed |
+| Foreground app | Its process, children, same-named peers, and any session they occupy are never lowered |
+| Session shared with a protected program | The session is not lowered as a whole; only the single process is |
+| User switches to a lowered job | Restored immediately |
+| Strongest step did not help | Everything is restored, an event is logged, and the daemon pauses (`retry_after_secs`, default 120) |
 | Pressure ends / `SIGTERM` | Everything is restored |
-| Crash (`kill -9`, power loss) | Next start, or `ramflow restore`, replays the journal — also when the crash came between two steps |
-| User changed the value meanwhile | Their value stands; it is never overwritten |
-| PID reuse | Processes are identified by pid **and** start time |
+| Crash (`kill -9`, power loss) | Next start, or `ramflow restore`, replays the journal, including a crash between journal write and apply |
+| User changed the value meanwhile | Their value stands |
+| PID reuse | Identity is pid **and** start time |
 | Reboot | Journal of the previous boot is discarded |
-| No privilege to undo | `--apply` is refused (lowering priority is easy and impossible to undo without `CAP_SYS_NICE`) |
-| Built-in protected set | systemd, sshd, Xorg, gnome-shell, pipewire, … even if listed or "hogging" |
-| `auto` | Off by default; skips system accounts (uid < 1000); needs a known foreground |
+| No privilege to undo | `--apply` is refused without root or `CAP_SYS_NICE` |
+| Built-in protected set | `systemd`, `sshd`, `Xorg`, `gnome-shell`, `pipewire`, compositors, `ramflow`, … |
+| `auto` | Off by default; skips uid &lt; 1000; needs a known foreground |
 
-Linux keeps nice values **per thread**. RamFlow changes every thread of a job and, on restore, only the threads still at the value it set.
+The systemd unit grants `CAP_SYS_NICE`, `CAP_SYS_PTRACE`, and `CAP_DAC_OVERRIDE` (needed to write another user's `/proc/<pid>/autogroup`). Without the last capability, session lowering falls back to per-process nice.
 
-## Optional: trim idle big apps (`trim_idle`, off by default)
-
-Under *critical* memory pressure, asks the kernel to reclaim the idle anonymous memory of large, long-idle, non-foreground user apps (`process_madvise(MADV_PAGEOUT)`, Linux 5.10+).
-Needs a known foreground and benefits from swap/zram. One process per sample, with a cooldown.
-Memory trouble alone never lowers any priority: there is no evidence that nice helps with memory.
-
-## Does it actually help?
-
-**New research evidence (2026-11-26):** [Cgroup-aware scheduling scalability study](docs/evidence/2026-11-26-cgroup-scaling/README.md) — 2–8 vCPUs, 8 environments, 38,400 operation measurements. Results correspond to the research revision linked in the report.
-
-[`scripts/latency-bench.py`](scripts/latency-bench.py) runs a **victim** (a CPU-bound Python process standing in
-for "the program you work in") against 4 CPU-bound **culprits** (2× the cores), with real processes and the real
-daemon, nothing simulated. Four arms — *none*, *task* (single processes only), *group* (whole sessions, the
-default) and *auto* (no list) — are interleaved over 3 rounds, in three layouts. Medians; "long job" is one
-≈150 ms slice of the victim's work; alone, with no culprits, it takes 154–177 ms.
-Raw output: [`docs/evidence/2026-11-18-v0.2-effect/`](docs/evidence/2026-11-18-v0.2-effect/).
-
-Real Chrome study (5 paired blocks, search/sort p95 about 75–80 % lower, all raw data published; Korean): [`docs/REAL_CHROME_STUDY.ko.md`](docs/REAL_CHROME_STUDY.ko.md).
-
-**Culprits scattered over many sessions** (several unrelated apps or services — the case where plain `nice` fails)
-
-| Arm | Long job | vs. none | Short-burst p95 | Culprits' CPU |
-|---|---:|---:|---:|---:|
-| none | 378 ms | — | 2.80 ms | 1.73 / 2 cores |
-| task only (what `nice` alone does) | 400 ms | **+6 %** (no help — and RamFlow withdrew it 3 times, as designed) | 2.83 ms | 1.74 |
-| **group** (whole sessions) | **157 ms** | **−59 %** | 2.43 ms | 1.62 (−6 %) |
-| **auto** (no list at all) | **154 ms** | **−59 %** | 2.57 ms | 1.58 (−9 %) |
-
-**Culprits in the same session as the foreground** (e.g. everything started from one terminal)
-
-| Arm | Long job | vs. none | Culprits' CPU |
-|---|---:|---:|---:|
-| none | 397 ms | — | 1.73 |
-| task | 192 ms | −52 % | 1.58 (−8 %) |
-| group (falls back to task: the session is shared) | 173 ms | −57 % | 1.61 (−7 %) |
-| auto | 160 ms | −60 % | 1.56 (−10 %) |
-
-**All culprits together in one *other* session** — the kernel's autogroups already protect the foreground
-(167 ms vs. 154 ms alone, i.e. barely suffering). RamFlow's demand stayed under its threshold and it
-correctly did (almost) nothing; the differences in that layout are within noise and are **not** claimed.
-
-What this shows, and what it does not:
-
-- With a real victim, the long job runs **about as fast as when the machine is otherwise idle**, at the cost of
-  roughly 6–10 % of the culprits' throughput (priority is work-conserving: they still use the leftover CPU).
-- The measurements justify the two non-obvious design points: **whole-session lowering** (task-only is useless
-  across sessions) and **self-verification** (the useless action was detected and undone).
-- Short interactive bursts (1.5 ms every 10 ms) gain little: Linux already favours sleepers (p95 differences of
-  ±10 % between arms are noise; single rounds ranged 1.6–6.3 ms).
-- Caveats: one 2-core VM, kernel 6.18, an extreme synthetic load, a Python probe — not a real browser or editor.
-  The `auto` hog threshold (35 % of a core for 5 s, 15 % while the whole machine is saturated) was chosen on a 2-core VM with synthetic culprits. cgroup v2
-  `cpu.weight` hosts, other architectures and Wayland compositors were not tested. The numbers in the Windows
-  README were measured on Windows and do not carry over.
-
-## Measured overhead
-
-Release build, 2-core / 8 GB Linux box:
-
-| | |
-|---|---|
-| Binary | 597 KiB |
-| Idle (2 s interval, 12 s) | 2.4 MiB resident · 0 CPU ticks · 1 thread |
-| While engaged (0.5 s interval) | 2.4 MiB resident, a fraction of a percent of one core |
-
-## Verification
-
-[CI at b742fce](https://github.com/homesweetlove/RamFlow_Linux/actions/runs/45751477829) passed 149 tests (129 + 10 + 10) on each of Ubuntu 24.04 x86-64 and ARM64 with `cargo test --release`. Both runners passed `cargo fmt --check` and Clippy. The optional Chrome benchmark was skipped in this run.
-
-Coverage includes CPU cgroup detection, session selection, per-thread restoration, journal recovery after a crash, preserving user changes to priorities and dry-run behavior.
+Daemon overhead from [docs/evidence/2026-11-19-overhead/results.json](docs/evidence/2026-11-19-overhead/results.json): release binary 645,264 bytes; 60 s auto-mode sample under load used 0.07% of one core and 2,664 KiB RSS with 0 extra idle processes, 1.13% and 3,244 KiB with 2,000 idle processes, 1 thread.
 
 ## Limitations
 
-- No GUI / tray yet — command line and service only.
-- Without a known foreground (Wayland without `foreground_cmd`) RamFlow judges by the machine-wide stall rate
-  and cannot tell which program you are working in; `auto` and `trim_idle` stay off.
-- Lowering a whole session also slows its other members (a shell in that session, say). Sessions that contain
-  protected programs are never lowered as a whole.
-- RamFlow detects CPU cgroups to select a scope. It changes nice/autogroup priorities and leaves `cpu.weight`, core placement and swap configuration untouched.
-- The original two-core benchmark used x86-64 and kernel 6.18. The later Chrome study used a Hyper-V VM with kernel 6.8. ARM64 coverage is limited to CI. The unit file is syntax-checked but was not booted under a real systemd here.
-- `process_madvise` was verified to succeed on a real process, but this machine has no swap, so actual RAM reduction was not observed.
-
-Design notes (Korean): [docs/DESIGN.ko.md](docs/DESIGN.ko.md)
+- CLI and systemd service only; no GUI.
+- Without a known foreground, RamFlow cannot tell which program you are using; `auto` and `trim_idle` stay off.
+- Lowering a whole session also slows other members of that session. Sessions that contain protected programs are never lowered as a whole.
+- RamFlow reads CPU cgroup membership to choose task vs session scope. It changes nice and autogroup values. It does not write `cpu.weight`, pin cores, or change swap.
+- The 8-environment Chrome study ran on one Hyper-V host. ARM64 coverage on current `main` is CI build/test, not that Chrome study.
+- `process_madvise` success was checked; actual RAM reduction depends on swap/zram and was not observed on the original no-swap test machine.
 
 ## License
 
