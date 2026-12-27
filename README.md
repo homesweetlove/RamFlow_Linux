@@ -8,6 +8,8 @@
 [![English](https://img.shields.io/badge/Language-English-2F81F7)](README.md)
 [![한국어](https://img.shields.io/badge/%EC%96%B8%EC%96%B4-%ED%95%9C%EA%B5%AD%EC%96%B4-2F81F7)](README.ko.md)
 
+![RamFlow_Linux demo](docs/demo.gif)
+
 RamFlow is a zero-dependency Rust daemon that measures how long the foreground process waits for a CPU, lowers the nice priority of selected background work only while that wait is real, and journals every change so it can restore the original values.
 
 [8-environment Chrome study](docs/evidence/2026-11-26-cgroup-scaling/README.md) · [raw archive](docs/evidence/2026-11-26-cgroup-scaling/ramflow-full-study.tar.gz) · [interactive comparison](https://homesweetlove.github.io/work.html#ramflow-linux) · [design notes (Korean)](docs/DESIGN.ko.md) · [Windows sibling](https://github.com/homesweetlove/RamFlow_Windows)
