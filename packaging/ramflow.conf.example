@@ -40,6 +40,13 @@ nice_target = 19
 # 보호 대상이 같은 세션에 있으면 세션 전체는 낮추지 않습니다.
 use_autogroup = true
 
+# 앞 프로그램과 방해 작업이 서로 다른 제어 그룹(cgroup)에 있으면, 어느 그룹의 CPU 몫을 낮출지 정합니다.
+#   contention : 두 프로그램의 그룹 경로가 갈라지는 지점 (기본). 실제로 앞 프로그램과 CPU 를 다투는 자리입니다.
+#                그 그룹에 같이 들어 있는 다른 프로그램도 함께 느려질 수 있습니다. 보호 대상이 있으면 낮추지 않습니다.
+#   leaf       : 방해 작업이 직접 속한 그룹 (비교 실험용)
+#   off        : 제어 그룹을 바꾸지 않음
+cgroup_scope = contention
+
 # ── 절대 건드리지 않을 프로그램 (기본 보호 목록에 더해서) ─────────
 # 기본으로 systemd, sshd, Xorg, gnome-shell, pipewire 등은 이미 보호됩니다.
 #protect = comm:obs

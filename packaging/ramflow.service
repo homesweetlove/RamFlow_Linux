@@ -17,7 +17,8 @@ StateDirectory=ramflow
 #   CAP_SYS_NICE      lower/raise priorities
 #   CAP_SYS_PTRACE    read other processes' details
 #   CAP_DAC_OVERRIDE  write another user's /proc/<pid>/autogroup (lowering a whole session);
-#                     without it RamFlow falls back to lowering single processes
+#                     and a user session's control groups; without it RamFlow falls back to
+#                     lowering single processes
 CapabilityBoundingSet=CAP_SYS_NICE CAP_SYS_PTRACE CAP_DAC_OVERRIDE
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -25,7 +26,9 @@ ProtectHome=read-only
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
-ProtectControlGroups=yes
+# RamFlow writes cpu.weight of the control group that competes with the foreground. With "yes"
+# that is refused and it falls back to per-process priorities (same as cgroup_scope = off).
+ProtectControlGroups=no
 ProtectClock=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

@@ -109,7 +109,7 @@ foreground_cmd = hyprctl activewindow -j | jq .pid   # Wayland: print focused pi
 
 X11 foreground detection uses `xprop`. On Wayland, set `foreground_cmd` to a command that prints the focused window's pid. Without a known foreground, `yield` still works using machine-wide CPU PSI; `auto` and `trim_idle` stay off.
 
-Other keys that match the current parser include `interval_ms` (default 2000), `nice_target` (default 19), `use_autogroup` (default true), `autogroup_cgroup_guard` (default true), `auto_hog_cpu` (35), `auto_hog_cpu_busy` (15), and `trim_idle` (false).
+Other keys that match the current parser include `interval_ms` (default 2000), `nice_target` (default 19), `use_autogroup` (default true), `autogroup_cgroup_guard` (default true), `cgroup_scope` (`contention`/`leaf`/`off`, default `contention`), `auto_hog_cpu` (35), `auto_hog_cpu_busy` (15), and `trim_idle` (false).
 
 ## Safety / Reversibility
 
@@ -140,7 +140,7 @@ Daemon overhead from [docs/evidence/2026-11-19-overhead/results.json](docs/evide
 - CLI and systemd service only; no GUI.
 - Without a known foreground, RamFlow cannot tell which program you are using; `auto` and `trim_idle` stay off.
 - Lowering a whole session also slows other members of that session. Sessions that contain protected programs are never lowered as a whole.
-- RamFlow reads CPU cgroup membership to choose task vs session scope. It changes nice and autogroup values. It does not write `cpu.weight`, pin cores, or change swap.
+- RamFlow reads CPU cgroup membership to choose task vs session scope. It changes nice and autogroup values and, when the foreground and a culprit live in different CPU cgroups, the `cpu.weight` (v1: `cpu.shares`) of the culprit's group at the point where their paths part ([study](docs/evidence/2026-12-30-contention-point/README.md)). Other programs in that group slow down with it; `cgroup_scope = off` disables this. It writes the files directly rather than through systemd, so a `daemon-reload` may reset a weight while it is lowered. It does not pin cores or change swap.
 - The 8-environment Chrome study ran on one Hyper-V host. ARM64 coverage on current `main` is CI build/test, not that Chrome study.
 - `process_madvise` success was checked; actual RAM reduction depends on swap/zram and was not observed on the original no-swap test machine.
 

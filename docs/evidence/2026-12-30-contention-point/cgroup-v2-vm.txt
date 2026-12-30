@@ -1,0 +1,24 @@
+Booting from ROM..c.=== 6.8.0-163-generic cgroup: cgroup2fs controllers: cpuset cpu io memory hugetlb pids rdma misc
+test a_busy_machine_without_a_suffering_foreground_changes_nothing ... ok
+test a_job_in_another_session_is_lowered_as_a_session_and_given_back ... ok
+test a_nested_control_group_is_lowered_where_the_paths_part_and_recovered_after_a_crash ... ok
+test a_session_is_recovered_after_a_crash_too ... ok
+test a_suffering_foreground_makes_it_lower_every_thread_and_calm_gives_them_back ... ok
+test a_thread_the_user_reniced_keeps_its_own_value ... ok
+test auto_mode_finds_a_real_hog_without_a_list ... ok
+test dry_run_changes_nothing_on_a_real_process ... ok
+test page_out_runs_against_a_real_process ... ok
+test recovers_after_a_crash_from_the_journal_alone ... ok
+test the_foreground_process_is_never_lowered_even_if_listed ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.29s
+=== daemon end to end
+양보 시작: 앞에 있는 프로그램이 CPU를 기다리는 비율 58% → 단계 2 (우선순위값 10)
+양보: 제어 그룹 /batch (hogjob 포함) CPU 몫 300 → 32
+양보 단계 조절: 단계 3 (우선순위값 15), 기다림 44%
+양보: 제어 그룹 /batch (hogjob 포함) CPU 몫 300 → 11
+engaged: batch=11 job=100 app=100
+cpu in 5 s: foreground 4299 ms, batch 473 ms
+after kill -9: batch=11
+원복: 제어 그룹 /batch CPU 몫 300로 되돌림
+after restore: batch=300
+=== END
