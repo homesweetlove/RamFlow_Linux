@@ -66,6 +66,18 @@ impl Matcher {
     }
 }
 
+/// Which CPU control group is lowered when culprit and foreground live in different ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CgroupScope {
+    /// The group below the point where the paths of culprit and foreground part: the one that
+    /// actually competes with the foreground.
+    Contention,
+    /// The culprit's own (innermost) group. For comparison studies.
+    Leaf,
+    /// Never change control groups.
+    Off,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     /// Observe and report only; change nothing. This is the default.
@@ -83,6 +95,7 @@ pub struct Config {
     pub use_autogroup: bool,
     /// Prefer task control where a non-root CPU cgroup supersedes autogroup.
     pub autogroup_cgroup_guard: bool,
+    pub cgroup_scope: CgroupScope,
     /// Find CPU hogs automatically instead of relying only on `yield`.
     pub auto: bool,
     /// A process is a hog above this share of one core (percent) …
@@ -138,6 +151,7 @@ impl Default for Config {
             nice_target: 19,
             use_autogroup: true,
             autogroup_cgroup_guard: true,
+            cgroup_scope: CgroupScope::Contention,
             auto: false,
             auto_hog_cpu: 35.0,
             auto_hog_cpu_busy: 15.0,
@@ -251,6 +265,18 @@ impl Config {
                             "use_autogroup: true/false 가 필요합니다 ('{value}')"
                         ))
                     })?
+                }
+                "cgroup_scope" => {
+                    c.cgroup_scope = match value {
+                        "contention" => CgroupScope::Contention,
+                        "leaf" => CgroupScope::Leaf,
+                        "off" => CgroupScope::Off,
+                        _ => {
+                            return Err(err(format!(
+                        "cgroup_scope: contention/leaf/off 가운데 하나가 필요합니다 ('{value}')"
+                    )))
+                        }
+                    }
                 }
                 "autogroup_cgroup_guard" => {
                     c.autogroup_cgroup_guard = parse_bool(value).ok_or_else(|| {

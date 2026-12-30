@@ -6,14 +6,16 @@
 //! boot id and to the process start time, so a rebooted machine or a reused pid is never
 //! touched by mistake.
 //!
-//! Two kinds of change are journaled: the nice value of one process (`Task`) and the nice value
-//! of a whole scheduler autogroup, i.e. a session (`Group`).
+//! Three kinds of change are journaled: the nice value of one process (`Task`), the nice value
+//! of a whole scheduler autogroup, i.e. a session (`Group`), and the CPU weight of a control
+//! group (`Cgroup`).
 
 use crate::proc::Identity;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+const MAGIC_V3: &str = "ramflow-journal 3";
 const MAGIC_V2: &str = "ramflow-journal 2";
 const MAGIC_V1: &str = "ramflow-journal 1";
 
@@ -23,6 +25,8 @@ pub enum Kind {
     Task,
     /// The nice value of a scheduler autogroup (a whole session).
     Group,
+    /// The CPU weight of a control group. The three `*_nice` fields hold weights.
+    Cgroup,
 }
 
 /// What an entry is about: a process, or an autogroup id.
@@ -30,6 +34,8 @@ pub enum Kind {
 pub enum Key {
     Task(Identity),
     Group(u64),
+    /// Kernel id (inode number) of the control group's directory.
+    Cgroup(u64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,8 +44,10 @@ pub struct Entry {
     pub id: Identity,
     pub comm: String,
     pub kind: Kind,
-    /// Autogroup id (only meaningful for `Group`, else 0).
+    /// Autogroup id for `Group`, kernel cgroup id for `Cgroup`, else 0.
     pub group: u64,
+    /// Path of the control group inside its hierarchy (only for `Cgroup`, else empty).
+    pub path: String,
     pub original_nice: i32,
     pub applied_nice: i32,
     /// The value in force before the most recent change. A change of level is journaled before
@@ -55,6 +63,7 @@ impl Entry {
             comm: comm.to_string(),
             kind: Kind::Task,
             group: 0,
+            path: String::new(),
             original_nice: original,
             applied_nice: applied,
             previous_nice: applied,
@@ -67,6 +76,27 @@ impl Entry {
             comm: comm.to_string(),
             kind: Kind::Group,
             group,
+            path: String::new(),
+            original_nice: original,
+            applied_nice: applied,
+            previous_nice: applied,
+        }
+    }
+
+    pub fn cgroup(
+        id: Identity,
+        comm: &str,
+        cgroup_id: u64,
+        path: &str,
+        original: i32,
+        applied: i32,
+    ) -> Entry {
+        Entry {
+            id,
+            comm: comm.to_string(),
+            kind: Kind::Cgroup,
+            group: cgroup_id,
+            path: path.to_string(),
             original_nice: original,
             applied_nice: applied,
             previous_nice: applied,
@@ -77,6 +107,7 @@ impl Entry {
         match self.kind {
             Kind::Task => Key::Task(self.id),
             Kind::Group => Key::Group(self.group),
+            Kind::Cgroup => Key::Cgroup(self.group),
         }
     }
 }
@@ -101,14 +132,19 @@ fn sanitize(comm: &str) -> String {
 }
 
 pub fn serialize(boot_id: &str, entries: &[Entry]) -> String {
-    let mut s = format!("{MAGIC_V2}\nboot\t{boot_id}\n");
+    // The newer format is only used when it is needed, so an older RamFlow can still undo
+    // everything it knows about.
+    let v3 = entries.iter().any(|e| e.kind == Kind::Cgroup);
+    let magic = if v3 { MAGIC_V3 } else { MAGIC_V2 };
+    let mut s = format!("{magic}\nboot\t{boot_id}\n");
     for e in entries {
         let kind = match e.kind {
             Kind::Task => "task",
             Kind::Group => "group",
+            Kind::Cgroup => "cgroup",
         };
         s.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             e.id.pid,
             e.id.start,
             kind,
@@ -118,6 +154,11 @@ pub fn serialize(boot_id: &str, entries: &[Entry]) -> String {
             e.previous_nice,
             sanitize(&e.comm)
         ));
+        if v3 {
+            s.push('\t');
+            s.push_str(&e.path);
+        }
+        s.push('\n');
     }
     s
 }
@@ -128,7 +169,7 @@ pub fn serialize(boot_id: &str, entries: &[Entry]) -> String {
 pub fn parse(text: &str) -> Option<(String, Vec<Entry>)> {
     let mut lines = text.lines();
     let magic = lines.next()?;
-    if magic != MAGIC_V2 && magic != MAGIC_V1 {
+    if magic != MAGIC_V3 && magic != MAGIC_V2 && magic != MAGIC_V1 {
         return None;
     }
     let boot = lines.next()?.strip_prefix("boot\t")?.to_string();
@@ -152,13 +193,15 @@ pub fn parse(text: &str) -> Option<(String, Vec<Entry>)> {
             ));
             continue;
         }
-        let f: Vec<&str> = line.splitn(8, '\t').collect();
-        if f.len() != 8 {
+        let want = if magic == MAGIC_V3 { 9 } else { 8 };
+        let f: Vec<&str> = line.splitn(want, '\t').collect();
+        if f.len() != want {
             continue;
         }
         let kind = match f[2] {
             "task" => Kind::Task,
             "group" => Kind::Group,
+            "cgroup" if want == 9 && f[8].starts_with('/') => Kind::Cgroup,
             _ => continue,
         };
         let (Ok(pid), Ok(start), Ok(group), Ok(original), Ok(applied), Ok(previous)) = (
@@ -176,6 +219,7 @@ pub fn parse(text: &str) -> Option<(String, Vec<Entry>)> {
             comm: f[7].to_string(),
             kind,
             group,
+            path: f.get(8).unwrap_or(&"").to_string(),
             original_nice: original,
             applied_nice: applied,
             previous_nice: previous,
@@ -305,6 +349,25 @@ mod tests {
         assert_eq!(back[2], es[2]);
         assert_eq!(back[2].kind, Kind::Group);
         assert_eq!(back[2].group, 77);
+    }
+
+    #[test]
+    fn cgroup_entries_roundtrip_and_switch_the_format() {
+        let es = vec![
+            entry(10, 100),
+            Entry::cgroup(id(12, 102), "make", 4242, "/app.slice/a b.scope", 100, 4),
+        ];
+        let text = serialize("b", &es);
+        assert!(text.starts_with(MAGIC_V3));
+        assert_eq!(parse(&text).unwrap().1, es);
+        // Without a cgroup entry the older format is kept.
+        assert!(serialize("b", &es[..1]).starts_with(MAGIC_V2));
+    }
+
+    #[test]
+    fn a_cgroup_entry_without_an_absolute_path_is_skipped() {
+        let text = format!("{MAGIC_V3}\nboot\tb\n1\t2\tcgroup\t9\t100\t4\t4\tx\trelative\n1\t2\tcgroup\t9\t100\t4\t4\tx\n");
+        assert!(parse(&text).unwrap().1.is_empty());
     }
 
     #[test]

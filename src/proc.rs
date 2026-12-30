@@ -152,7 +152,7 @@ pub struct Identity {
     pub start: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct ProcessSample {
     pub pid: i32,
     pub ppid: i32,
@@ -308,6 +308,177 @@ fn cpu_cgroup_overrides<F: Fn(&std::path::Path) -> bool>(membership: &str, has_w
     false
 }
 
+/// The mounted hierarchy that holds the CPU controller, v1 (`cpu.shares`) or v2 (`cpu.weight`).
+///
+/// Paths handed in and out are relative to the hierarchy root ("/a/b"), as in
+/// `/proc/<pid>/cgroup`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CpuCgroups {
+    mount: PathBuf,
+    v2: bool,
+}
+
+/// Undo the octal escapes (`\\040` ...) used in `/proc/<pid>/mountinfo`.
+fn unescape_mount(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 4])
+                .ok()
+                .and_then(|o| u8::from_str_radix(o, 8).ok())
+            {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl CpuCgroups {
+    pub fn at(mount: impl Into<PathBuf>, v2: bool) -> Self {
+        CpuCgroups {
+            mount: mount.into(),
+            v2,
+        }
+    }
+
+    /// Find the hierarchy in a `mountinfo` text. A v1 mount that carries `cpu` wins, because a
+    /// controller lives in exactly one hierarchy. Mounts that show only a part of the
+    /// hierarchy (their root is not "/") are refused: paths could not be translated safely.
+    pub fn from_mountinfo(text: &str) -> Option<Self> {
+        let mut unified = None;
+        for line in text.lines() {
+            let Some((left, right)) = line.split_once(" - ") else {
+                continue;
+            };
+            let l: Vec<&str> = left.split(' ').collect();
+            let r: Vec<&str> = right.split(' ').collect();
+            if l.len() < 5 || r.len() < 3 || l[3] != "/" {
+                continue;
+            }
+            let at = unescape_mount(l[4]);
+            match r[0] {
+                "cgroup" if r[2].split(',').any(|o| o == "cpu") => {
+                    return Some(Self::at(at, false))
+                }
+                "cgroup2" if unified.is_none() => unified = Some(Self::at(at, true)),
+                _ => {}
+            }
+        }
+        unified
+    }
+
+    /// Where the hierarchy is mounted, and whether it is v2.
+    pub fn mounted_at(&self) -> (&std::path::Path, bool) {
+        (&self.mount, self.v2)
+    }
+
+    fn dir(&self, path: &str) -> Option<PathBuf> {
+        let rel = path.strip_prefix('/')?;
+        if rel.is_empty()
+            || rel
+                .split('/')
+                .any(|c| c.is_empty() || c == "." || c == "..")
+        {
+            return None; // never the root itself, never outside
+        }
+        Some(self.mount.join(rel))
+    }
+
+    fn weight_file(&self) -> &'static str {
+        if self.v2 {
+            "cpu.weight"
+        } else {
+            "cpu.shares"
+        }
+    }
+
+    /// The smallest weight the kernel accepts.
+    pub fn min_weight(&self) -> i32 {
+        if self.v2 {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// The control group in which the scheduler accounts a process with this
+    /// `/proc/<pid>/cgroup` text: on v2 the deepest ancestor where the CPU controller is
+    /// active. `None`: directly in the root (where autogroup applies), or not visible.
+    pub fn scheduling_group(&self, membership: &str) -> Option<String> {
+        let raw = membership.lines().find_map(|line| {
+            let mut f = line.splitn(3, ':');
+            let (id, ctl, path) = (f.next()?, f.next()?, f.next()?);
+            let hit = if self.v2 {
+                id == "0" && ctl.is_empty()
+            } else {
+                ctl.split(',').any(|c| c == "cpu")
+            };
+            hit.then_some(path)
+        })?;
+        self.dir(raw)?;
+        let mut path = raw;
+        while !path.is_empty() {
+            if self.dir(path)?.join(self.weight_file()).is_file() {
+                return Some(path.to_string());
+            }
+            path = &path[..path.rfind('/')?];
+        }
+        None
+    }
+
+    pub fn weight(&self, path: &str) -> Option<i32> {
+        fs::read_to_string(self.dir(path)?.join(self.weight_file()))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    pub fn set_weight(&self, path: &str, weight: i32) -> std::io::Result<()> {
+        let dir = self
+            .dir(path)
+            .ok_or_else(|| std::io::Error::other("잘못된 cgroup 경로"))?;
+        // Never create a file: a vanished group must be an error.
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(self.weight_file()))?
+            .write_all(format!("{weight}\n").as_bytes())
+    }
+
+    /// Kernel id of the group: the inode number of its directory, not reused within a boot.
+    pub fn id(&self, path: &str) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(self.dir(path)?).ok().map(|m| m.ino())
+    }
+
+    /// Every process in the group and below it. `None` when any part cannot be read
+    /// (callers must then treat the group as unsafe).
+    pub fn members(&self, path: &str) -> Option<Vec<i32>> {
+        let mut out = Vec::new();
+        let mut todo = vec![self.dir(path)?];
+        while let Some(d) = todo.pop() {
+            for l in fs::read_to_string(d.join("cgroup.procs")).ok()?.lines() {
+                out.push(l.trim().parse().ok()?);
+            }
+            for e in fs::read_dir(&d).ok()? {
+                let e = e.ok()?;
+                if e.file_type().ok()?.is_dir() {
+                    todo.push(e.path());
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
 /// Access to a `/proc` tree (the real one, or a fixture directory in tests).
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -416,6 +587,16 @@ impl Proc {
                 .join("cpu.weight")
                 .is_file()
         })
+    }
+
+    /// Raw `/proc/<pid>/cgroup` text.
+    pub fn cgroup_membership(&self, pid: i32) -> Option<String> {
+        self.read(&format!("{pid}/cgroup"))
+    }
+
+    /// The hierarchy with the CPU controller, as this process sees it.
+    pub fn cpu_cgroups(&self) -> Option<CpuCgroups> {
+        CpuCgroups::from_mountinfo(&self.read("self/mountinfo")?)
     }
 
     /// Total time (ns) all threads of `pid` spent runnable-but-waiting for a CPU.
@@ -576,6 +757,68 @@ mod tests {
         assert!(!cpu_cgroup_overrides("2:cpu,cpuacct:/\n", active));
         assert!(!cpu_cgroup_overrides("2:memory:/work\n", active));
         assert!(cpu_cgroup_overrides("0::/../outside\n", active));
+    }
+
+    #[test]
+    fn cpu_hierarchy_is_found_in_mountinfo() {
+        let v2 = "30 24 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw,nsdelegate\n";
+        assert_eq!(
+            CpuCgroups::from_mountinfo(v2),
+            Some(CpuCgroups::at("/sys/fs/cgroup", true))
+        );
+        let hybrid = "30 24 0:26 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw\n\
+                      31 24 0:27 / /sys/fs/cgroup/cpuset rw - cgroup cgroup rw,cpuset\n\
+                      32 24 0:28 / /mnt/a\\040b rw shared:9 - cgroup cgroup rw,cpu,cpuacct\n";
+        assert_eq!(
+            CpuCgroups::from_mountinfo(hybrid),
+            Some(CpuCgroups::at("/mnt/a b", false))
+        );
+        // A container's partial view cannot be translated, so it is not used.
+        let part = "30 24 0:26 /docker/x /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
+        assert_eq!(CpuCgroups::from_mountinfo(part), None);
+        assert_eq!(CpuCgroups::from_mountinfo("nonsense"), None);
+    }
+
+    #[test]
+    fn scheduling_group_is_the_deepest_one_with_the_controller() {
+        let d = std::env::temp_dir().join(format!("ramflow-cg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("user.slice/app.slice/x.scope/inner")).unwrap();
+        fs::write(d.join("user.slice/cpu.weight"), "100\n").unwrap();
+        fs::write(d.join("user.slice/app.slice/cpu.weight"), "50\n").unwrap();
+        for (p, t) in [
+            ("user.slice", ""),
+            ("user.slice/app.slice", "7\n"),
+            ("user.slice/app.slice/x.scope", "8\n9\n"),
+        ] {
+            fs::write(d.join(p).join("cgroup.procs"), t).unwrap();
+        }
+        let c = CpuCgroups::at(&d, true);
+        assert_eq!(
+            c.scheduling_group("0::/user.slice/app.slice/x.scope\n"),
+            Some("/user.slice/app.slice".into())
+        );
+        assert_eq!(c.scheduling_group("0::/\n"), None);
+        assert_eq!(c.scheduling_group("0::/../outside\n"), None);
+        assert_eq!(c.scheduling_group("0::/other.slice\n"), None);
+        assert_eq!(c.weight("/user.slice/app.slice"), Some(50));
+        c.set_weight("/user.slice/app.slice", 7).unwrap();
+        assert_eq!(c.weight("/user.slice/app.slice"), Some(7));
+        assert!(c.set_weight("/", 1).is_err(), "the root is never touched");
+        assert!(c.set_weight("/user.slice/../x", 1).is_err());
+        assert!(c.set_weight("/gone", 1).is_err());
+        assert!(!d.join("gone").exists());
+        // `inner` has no readable cgroup.procs: the member list is incomplete, so refused.
+        assert_eq!(c.members("/user.slice"), None);
+        fs::write(
+            d.join("user.slice/app.slice/x.scope/inner/cgroup.procs"),
+            "10\n",
+        )
+        .unwrap();
+        let mut m = c.members("/user.slice").unwrap();
+        m.sort_unstable();
+        assert_eq!(m, vec![7, 8, 9, 10]);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

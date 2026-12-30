@@ -11,11 +11,18 @@
 //! 1. Nothing is changed in dry-run mode.
 //! 2. The original value is journaled to disk *before* a change; if that fails, no change is made.
 //! 3. The foreground process, everything it started, same-named peers and the built-in protected
-//!    set are never lowered; a whole session is only lowered if none of its members is protected.
+//!    set are never lowered; a whole session or control group is only lowered if none of its
+//!    members is protected.
+//!
+//! Where to act: the kernel shares the CPU level by level (control groups, then sessions, then
+//! tasks), so a priority only matters among siblings. Culprit and foreground compete at the
+//! point where their paths part, and that is where the culprit's side is lowered
+//! (see [`Engine::contention_group`]).
+//!
 //! 4. A change is undone as soon as the suffering ends, the action proves useless, the process
 //!    becomes the foreground, or the daemon stops — but never over a value somebody else set.
 
-use crate::config::{trunc_comm, Config};
+use crate::config::{trunc_comm, CgroupScope, Config};
 use crate::controller::{Controller, ControllerCfg, Decision, Input};
 use crate::journal::{Entry, Journal, Key, Kind};
 use crate::policy::{MemoryTracker, Signals};
@@ -58,6 +65,11 @@ pub const MAX_RESTORE_FAILURES: u32 = 5;
 
 /// The strongest nice value of each level. Level 1 is a nudge, level 4 the floor.
 const LADDER: [i32; 4] = [5, 10, 15, 19];
+
+/// The kernel's weight for nice 0..=19 (`sched_prio_to_weight`), where nice 0 is 1024.
+const NICE_WEIGHT: [i64; 20] = [
+    1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110, 87, 70, 56, 45, 36, 29, 23, 18, 15,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Source {
@@ -113,6 +125,18 @@ pub enum Event {
         comm: String,
         nice: i32,
         group: bool,
+    },
+    /// A control group's CPU weight was lowered (`dry`: would have been).
+    CgroupYielded {
+        path: String,
+        comm: String,
+        from: i32,
+        to: i32,
+        dry: bool,
+    },
+    CgroupRestored {
+        path: String,
+        weight: i32,
     },
     RestoreFailed {
         pid: i32,
@@ -228,6 +252,24 @@ impl fmt::Display for Event {
                     scope(*group)
                 )
             }
+            Event::CgroupYielded {
+                path,
+                comm,
+                from,
+                to,
+                dry,
+            } => write!(
+                f,
+                "{}: 제어 그룹 {path} ({comm} 포함) CPU 몫 {from} → {to}",
+                if *dry {
+                    "[예행연습] 양보 예정"
+                } else {
+                    "양보"
+                }
+            ),
+            Event::CgroupRestored { path, weight } => {
+                write!(f, "원복: 제어 그룹 {path} CPU 몫 {weight}로 되돌림")
+            }
             Event::RestoreFailed { pid, comm, reason } => {
                 write!(f, "원복 실패: {comm}({pid}) — {reason}")
             }
@@ -276,6 +318,28 @@ pub fn restore_one<P: Provider>(provider: &mut P, e: &Entry) -> Outcome {
     match e.kind {
         Kind::Task => restore_task(provider, e),
         Kind::Group => restore_group(provider, e),
+        Kind::Cgroup => restore_cgroup(provider, e),
+    }
+}
+
+fn restore_cgroup<P: Provider>(provider: &mut P, e: &Entry) -> Outcome {
+    if provider.cgroup_id(&e.path) != Some(e.group) {
+        return Outcome::Gone; // removed, or a new group with the same name
+    }
+    match provider.cgroup_weight(&e.path) {
+        None => return Outcome::Gone,
+        Some(w) if w == e.original_nice || !ours(e, w) => return Outcome::ChangedByUser,
+        Some(_) => {}
+    }
+    let r = provider.set_cgroup_weight(&e.path, e.original_nice);
+    match provider.cgroup_weight(&e.path) {
+        Some(w) if w == e.original_nice => Outcome::Restored,
+        Some(w) => Outcome::Failed(
+            r.err()
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| format!("값이 {w}로 남아 있음")),
+        ),
+        None => Outcome::Gone,
     }
 }
 
@@ -377,6 +441,14 @@ pub fn nice_for_level(level: u8, floor: i32) -> i32 {
     LADDER[(level.max(1) as usize - 1).min(LADDER.len() - 1)].min(floor)
 }
 
+/// The CPU weight of a control group at a level: its own weight scaled by what the level's nice
+/// value means to the kernel, so groups that had different weights keep their proportions.
+pub fn weight_for_level(original: i32, level: u8, floor: i32, min: i32) -> i32 {
+    let n = nice_for_level(level, floor).clamp(0, 19) as usize;
+    let w = (original as i64 * NICE_WEIGHT[n] + NICE_WEIGHT[0] / 2) / NICE_WEIGHT[0];
+    (w as i32).max(min)
+}
+
 /// How many levels are actually different from each other under this floor.
 fn distinct_levels(floor: i32) -> u8 {
     let mut seen: Vec<i32> = Vec::new();
@@ -461,6 +533,8 @@ pub struct Engine<P: Provider> {
     /// Sessions whose nice value could not be written (typically a missing capability):
     /// they are handled per process from then on, instead of failing again every sample.
     group_blocked: HashSet<u64>,
+    /// Same, for control groups.
+    cgroup_blocked: HashSet<u64>,
     was_critical: bool,
     me: i32,
 }
@@ -498,6 +572,7 @@ impl<P: Provider> Engine<P> {
             grp_since: HashMap::new(),
             grp_announced: HashSet::new(),
             group_blocked: HashSet::new(),
+            cgroup_blocked: HashSet::new(),
             was_critical: false,
             me: std::process::id() as i32,
         }
@@ -609,8 +684,20 @@ impl<P: Provider> Engine<P> {
             .filter(|p| p.autogroup != 0 && protected.contains(&p.pid))
             .map(|p| p.autogroup)
             .collect();
+        let unsafe_cgroups: HashSet<u64> = self
+            .journal
+            .entries()
+            .iter()
+            .filter(|e| e.kind == Kind::Cgroup)
+            .filter(|e| {
+                self.provider.cgroup_id(&e.path) != Some(e.group)
+                    || !self.cgroup_is_safe(&e.path, &procs, &protected)
+            })
+            .map(|e| e.group)
+            .collect();
         self.restore_entries(
             &|e| match e.kind {
+                Kind::Cgroup => unsafe_cgroups.contains(&e.group),
                 Kind::Task => !alive.contains(&e.id) || protected.contains(&e.id.pid),
                 Kind::Group => {
                     !alive_groups.contains(&e.group) || protected_groups.contains(&e.group)
@@ -1002,6 +1089,164 @@ impl<P: Provider> Engine<P> {
             .all(|p| !protected.contains(&p.pid) && !self.never_touch(p))
     }
 
+    /// May the control group `path` be lowered? Only if neither it nor anything below it holds
+    /// something we must not slow down, and only if we can see all of it.
+    fn cgroup_is_safe(
+        &self,
+        path: &str,
+        procs: &[ProcessSample],
+        protected: &HashSet<i32>,
+    ) -> bool {
+        let Some(members) = self.provider.cgroup_members(path) else {
+            return false;
+        };
+        let known: HashMap<i32, &ProcessSample> = procs.iter().map(|p| (p.pid, p)).collect();
+        members.iter().all(|pid| {
+            if protected.contains(pid) {
+                return false;
+            }
+            match known.get(pid) {
+                Some(p) => p.state == 'Z' || !self.never_touch(p),
+                // Started after the scan: look at it now.
+                None => self
+                    .provider
+                    .read(*pid)
+                    .map(|p| !protected.contains(&p.ppid) && !self.never_touch(&p))
+                    .unwrap_or(true),
+            }
+        })
+    }
+
+    /// The control group through which `pid` competes with the foreground.
+    ///
+    /// The kernel divides the CPU top-down: siblings share what their parent got. Two programs
+    /// therefore compete only at the lowest group that contains both, and there between the two
+    /// children that lead to them. Lowering anything deeper just redistributes the culprit's
+    /// own side. Climbing from the culprit's group while the group holds nothing protected ends
+    /// exactly at that child, because the next parent contains the foreground.
+    ///
+    /// `None`: the culprit's own group already contains something protected (typically the
+    /// foreground itself), or it is not in a CPU control group at all.
+    fn contention_group(
+        &self,
+        pid: i32,
+        procs: &[ProcessSample],
+        protected: &HashSet<i32>,
+        safety: &mut HashMap<String, bool>,
+    ) -> Option<String> {
+        let mut at = self.provider.cpu_cgroup(pid)?;
+        let mut best = None;
+        loop {
+            let safe = match safety.get(&at) {
+                Some(v) => *v,
+                None => {
+                    let v = self.cgroup_is_safe(&at, procs, protected);
+                    safety.insert(at.clone(), v);
+                    v
+                }
+            };
+            if !safe {
+                return best;
+            }
+            let parent = at[..at.rfind('/')?].to_string();
+            best = Some(at);
+            if parent.is_empty() || self.cfg.cgroup_scope == CgroupScope::Leaf {
+                return best;
+            }
+            at = parent;
+        }
+    }
+
+    /// Lower (or re-level) one control group, journal first. `false`: it could not be done.
+    fn lower_cgroup(
+        &mut self,
+        path: &str,
+        id: u64,
+        s: &ProcessSample,
+        level: u8,
+        change_existing: bool,
+        ev: &mut Vec<Event>,
+    ) -> bool {
+        let key = Key::Cgroup(id);
+        let existing = self.journal.get(key).cloned();
+        if existing.is_some() && !change_existing {
+            return true;
+        }
+        let Some(current) = self.provider.cgroup_weight(path) else {
+            return false;
+        };
+        if let Some(old) = &existing {
+            if !ours(old, current) {
+                return true; // somebody else took over: leave their value
+            }
+        }
+        let original = existing
+            .as_ref()
+            .map(|e| e.original_nice)
+            .unwrap_or(current);
+        let to = weight_for_level(
+            original,
+            level,
+            self.cfg.nice_target,
+            self.provider.min_cgroup_weight(),
+        );
+        if to >= original || existing.as_ref().is_some_and(|e| e.applied_nice == to) {
+            return true; // already at least that low
+        }
+        let event = |dry| Event::CgroupYielded {
+            path: path.to_string(),
+            comm: s.comm.clone(),
+            from: original,
+            to,
+            dry,
+        };
+        if self.cfg.dry_run {
+            if self.announced.insert(key) {
+                ev.push(event(true));
+            }
+            return true;
+        }
+        let mut entry = Entry::cgroup(s.identity(), &s.comm, id, path, original, to);
+        if let Some(old) = &existing {
+            entry.previous_nice = old.applied_nice;
+        }
+        self.journal.record(entry.clone());
+        if let Err(e) = self.journal.save() {
+            self.rollback_entry(key, &existing);
+            ev.push(Event::JournalError(e.to_string()));
+            return true; // without an undo record nothing else may be changed either
+        }
+        let result = if self.provider.cgroup_id(path) == Some(id) {
+            self.provider.set_cgroup_weight(path, to)
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        match result {
+            Ok(()) => {
+                entry.previous_nice = to;
+                self.journal.record(entry);
+                if let Err(e) = self.journal.save() {
+                    ev.push(Event::JournalError(e.to_string()));
+                }
+                self.restore_failures.remove(&key);
+                ev.push(event(false));
+                true
+            }
+            Err(e) => {
+                self.rollback_entry(key, &existing);
+                if let Err(e) = self.journal.save() {
+                    ev.push(Event::JournalError(e.to_string()));
+                }
+                ev.push(Event::ApplyFailed {
+                    pid: s.pid,
+                    comm: s.comm.clone(),
+                    reason: format!("{path}: {e}"),
+                });
+                false
+            }
+        }
+    }
+
     /// Bring the culprits to the nice value of `level`. Unless `change_existing` is set,
     /// culprits that are already lowered are left exactly as they are (so a value set by hand
     /// is not overwritten).
@@ -1017,7 +1262,43 @@ impl<P: Provider> Engine<P> {
         let to = nice_for_level(level, self.cfg.nice_target);
         let mut handled_groups = HashSet::new();
         let mut group_safety: HashMap<u64, bool> = HashMap::new();
+        let mut cgroup_safety: HashMap<String, bool> = HashMap::new();
+        if change_existing {
+            // A lowered group follows the level even when its programs no longer stand out as
+            // hogs: they use less CPU precisely because the group was lowered.
+            let ours: Vec<Entry> = self
+                .journal
+                .entries()
+                .iter()
+                .filter(|e| e.kind == Kind::Cgroup)
+                .cloned()
+                .collect();
+            for e in ours {
+                let by = ProcessSample {
+                    pid: e.id.pid,
+                    start: e.id.start,
+                    comm: e.comm.clone(),
+                    ..Default::default()
+                };
+                self.lower_cgroup(&e.path, e.group, &by, level, true, ev);
+            }
+        }
+        // Only with a known foreground is there a point where the paths part.
+        let by_cgroup = self.cfg.cgroup_scope != CgroupScope::Off && !protected.is_empty();
         for s in targets {
+            if by_cgroup && !self.journal.contains(Key::Task(s.identity())) {
+                let place = self
+                    .contention_group(s.pid, procs, protected, &mut cgroup_safety)
+                    .and_then(|p| self.provider.cgroup_id(&p).map(|id| (p, id)));
+                if let Some((path, id)) = place {
+                    if !self.cgroup_blocked.contains(&id) {
+                        if self.lower_cgroup(&path, id, s, level, false, ev) {
+                            continue;
+                        }
+                        self.cgroup_blocked.insert(id);
+                    }
+                }
+            }
             let use_group = self.cfg.use_autogroup
                 && s.autogroup != 0
                 && !self.group_blocked.contains(&s.autogroup)
@@ -1119,6 +1400,7 @@ impl<P: Provider> Engine<P> {
             None => match key {
                 Key::Group(g) => Entry::group(s.identity(), &s.comm, g, from, to),
                 Key::Task(_) => Entry::task(s.identity(), &s.comm, from, to),
+                Key::Cgroup(_) => unreachable!("control groups go through lower_cgroup"),
             },
         };
         if existing.is_none() {
@@ -1211,6 +1493,13 @@ impl<P: Provider> Engine<P> {
                     self.restore_failures.remove(&key);
                     self.journal.remove(key);
                     self.announced.remove(&key);
+                    if e.kind == Kind::Cgroup {
+                        ev.push(Event::CgroupRestored {
+                            path: e.path.clone(),
+                            weight: e.original_nice,
+                        });
+                        continue;
+                    }
                     ev.push(Event::Restored {
                         pid: e.id.pid,
                         comm: e.comm.clone(),
@@ -1341,6 +1630,11 @@ mod tests {
         fail_set: bool,
         fail_group_set: bool,
         cpu_cgroup: bool,
+        /// pid -> CPU control group
+        cg: HashMap<i32, String>,
+        weights: HashMap<String, i32>,
+        fail_weight: bool,
+        weight_calls: Vec<(String, i32)>,
         fail_restore: bool,
         set_calls: Vec<(i32, i32)>,
         group_calls: Vec<(u64, i32)>,
@@ -1424,6 +1718,10 @@ mod tests {
                 fail_set: false,
                 fail_group_set: false,
                 cpu_cgroup: false,
+                cg: HashMap::new(),
+                weights: HashMap::new(),
+                fail_weight: false,
+                weight_calls: vec![],
                 fail_restore: false,
                 set_calls: vec![],
                 group_calls: vec![],
@@ -1432,6 +1730,18 @@ mod tests {
         }
         fn by(&self, pid: i32) -> &ProcessSample {
             self.procs.iter().find(|p| p.pid == pid).unwrap()
+        }
+        fn put(&mut self, pid: i32, path: &str) {
+            self.cpu_cgroup = true;
+            self.cg.insert(pid, path.into());
+            let mut p = path;
+            while !p.is_empty() {
+                self.weights.entry(p.into()).or_insert(100);
+                p = &p[..p.rfind('/').unwrap()];
+            }
+        }
+        fn w(&self, path: &str) -> i32 {
+            self.weights[path]
         }
         fn gn(&self, g: u64) -> i32 {
             self.group_nice[&g]
@@ -1481,6 +1791,34 @@ mod tests {
         }
         fn cpu_cgroup_overrides_autogroup(&self, _pid: i32) -> bool {
             self.cpu_cgroup
+        }
+        fn cpu_cgroup(&self, pid: i32) -> Option<String> {
+            self.cg.get(&pid).cloned()
+        }
+        fn cgroup_id(&self, path: &str) -> Option<u64> {
+            self.weights.get(path)?;
+            Some(path.bytes().fold(7, |a, b| a * 31 % 1_000_003 + b as u64))
+        }
+        fn cgroup_members(&self, path: &str) -> Option<Vec<i32>> {
+            let below = format!("{path}/");
+            Some(
+                self.cg
+                    .iter()
+                    .filter(|(_, p)| *p == path || p.starts_with(&below))
+                    .map(|(pid, _)| *pid)
+                    .collect(),
+            )
+        }
+        fn cgroup_weight(&self, path: &str) -> Option<i32> {
+            self.weights.get(path).copied()
+        }
+        fn set_cgroup_weight(&mut self, path: &str, weight: i32) -> io::Result<()> {
+            self.weight_calls.push((path.into(), weight));
+            if self.fail_weight {
+                return Err(io::Error::from_raw_os_error(13));
+            }
+            self.weights.insert(path.into(), weight);
+            Ok(())
         }
         fn set_autogroup_nice(&mut self, pid: i32, nice: i32) -> io::Result<()> {
             let g = self
@@ -1792,6 +2130,187 @@ mod tests {
         assert!(e
             .journal()
             .contains(Key::Task(e.provider().by(10).identity())));
+        e.restore_everything();
+        assert_eq!(e.provider().by(10).nice, 0);
+    }
+
+    #[test]
+    fn weights_scale_with_the_original_and_respect_the_minimum() {
+        assert_eq!(weight_for_level(100, 1, 19, 1), 33);
+        assert_eq!(weight_for_level(100, 4, 19, 1), 1);
+        assert_eq!(weight_for_level(1024, 4, 19, 2), 15);
+        assert_eq!(weight_for_level(400, 2, 19, 1), 43);
+        assert_eq!(weight_for_level(3, 4, 19, 1), 1);
+        assert_eq!(weight_for_level(10_000, 4, 5, 1), 3271);
+    }
+
+    /// The foreground and the culprit in the given control groups.
+    fn placed(fg: &str, culprit: &str) -> Mock {
+        let mut m = scene(2);
+        m.put(FG, fg);
+        m.put(10, culprit);
+        m
+    }
+
+    #[test]
+    fn a_sibling_group_is_lowered_by_weight_and_restored() {
+        let mut e = engine(cfg(), placed("/app/fg", "/app/job"));
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 3, 60.0, 40.0, 60.0);
+        assert_eq!(e.provider().w("/app/job"), 11, "level 2 = nice 10");
+        assert_eq!(e.provider().w("/app"), 100);
+        assert!(e.provider().set_calls.is_empty() && e.provider().group_calls.is_empty());
+        e.restore_everything();
+        assert_eq!(e.provider().w("/app/job"), 100);
+        assert!(e.journal().is_empty());
+    }
+
+    #[test]
+    fn a_nested_culprit_is_lowered_where_the_paths_part() {
+        let mut e = engine(cfg(), placed("/app/fg", "/batch/a/b/job"));
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 3, 60.0, 40.0, 60.0);
+        assert_eq!(e.provider().w("/batch"), 11);
+        assert_eq!(e.provider().w("/batch/a/b/job"), 100);
+        assert_eq!(e.provider().weight_calls.len(), 1);
+    }
+
+    #[test]
+    fn the_leaf_variant_lowers_the_innermost_group() {
+        let c = Config {
+            cgroup_scope: CgroupScope::Leaf,
+            ..cfg()
+        };
+        let mut e = engine(c, placed("/app/fg", "/batch/a/b/job"));
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 3, 60.0, 40.0, 60.0);
+        assert_eq!(e.provider().w("/batch/a/b/job"), 11);
+        assert_eq!(e.provider().w("/batch"), 100);
+    }
+
+    #[test]
+    fn a_shared_group_falls_back_to_the_task() {
+        // Same group, and a culprit in an ancestor of the foreground's group.
+        for (f, c) in [("/app", "/app"), ("/app/fg", "/app")] {
+            let mut e = engine(cfg(), placed(f, c));
+            let mut t = 0;
+            run_seconds(&mut e, &mut t, 3, 60.0, 40.0, 60.0);
+            assert!(e.provider().weight_calls.is_empty(), "{f} {c}");
+            assert_eq!(e.provider().by(10).nice, 10, "{f} {c}");
+        }
+    }
+
+    #[test]
+    fn a_protected_bystander_keeps_the_action_below_it() {
+        let mut m = placed("/app/fg", "/batch/a/job");
+        m.procs.push(proc_(77, "sshd", 0, 3));
+        m.put(77, "/batch/ssh");
+        let mut e = engine(cfg(), m);
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 3, 60.0, 40.0, 60.0);
+        assert_eq!(e.provider().w("/batch"), 100);
+        assert_eq!(e.provider().w("/batch/a"), 11);
+    }
+
+    #[test]
+    fn group_weights_can_be_switched_off_and_need_a_known_foreground() {
+        let c = Config {
+            cgroup_scope: CgroupScope::Off,
+            ..cfg()
+        };
+        let mut e = engine(c, placed("/app/fg", "/batch/job"));
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 3, 60.0, 40.0, 60.0);
+        assert!(e.provider().weight_calls.is_empty());
+        assert_eq!(e.provider().by(10).nice, 10);
+
+        let mut m = placed("/app/fg", "/batch/job");
+        m.fg = None;
+        let mut e = engine(cfg(), m);
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 5, 60.0, 40.0, 60.0);
+        assert!(e.provider().weight_calls.is_empty());
+    }
+
+    #[test]
+    fn dry_run_only_announces_a_group_change() {
+        let c = Config {
+            dry_run: true,
+            ..cfg()
+        };
+        let mut e = engine(c, placed("/app/fg", "/batch/job"));
+        let mut t = 0;
+        let ev = run_seconds(&mut e, &mut t, 4, 60.0, 40.0, 60.0);
+        assert!(has(&ev, |e| matches!(
+            e,
+            Event::CgroupYielded { dry: true, .. }
+        )));
+        assert!(e.provider().weight_calls.is_empty());
+    }
+
+    #[test]
+    fn a_lowered_group_follows_the_level_even_without_targets() {
+        // The culprit is only known as a listed program; once it leaves the list's reach (here:
+        // it exits, a sibling keeps the group alive) the group must still be re-levelled.
+        let mut m = placed("/app/fg", "/batch/job");
+        m.procs.push(proc_(11, "other", 0, 2));
+        m.put(11, "/batch/job");
+        let mut e = engine(cfg(), m);
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 3, 60.0, 40.0, 60.0);
+        assert_eq!(e.provider().w("/batch"), 11);
+        e.provider_mut().procs.retain(|p| p.pid != 10);
+        e.provider_mut().cg.remove(&10);
+        run_seconds(&mut e, &mut t, 2, 60.0, 40.0, 60.0);
+        assert!(
+            e.provider().w("/batch") < 11,
+            "{}",
+            e.provider().w("/batch")
+        );
+        e.restore_everything();
+        assert_eq!(e.provider().w("/batch"), 100);
+    }
+
+    #[test]
+    fn a_group_weight_changed_by_hand_is_respected() {
+        let mut e = engine(cfg(), placed("/app/fg", "/batch/job"));
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 3, 60.0, 40.0, 60.0);
+        e.provider_mut().weights.insert("/batch".into(), 55);
+        run_seconds(&mut e, &mut t, 4, 60.0, 40.0, 60.0);
+        assert_eq!(e.provider().w("/batch"), 55);
+        e.restore_everything();
+        assert_eq!(e.provider().w("/batch"), 55);
+        assert!(e.journal().is_empty());
+    }
+
+    #[test]
+    fn switching_into_a_lowered_group_gives_it_back() {
+        let mut m = placed("/app/fg", "/batch/job");
+        m.procs.push(proc_(30, "editor", 0, 5));
+        m.put(30, "/batch/edit");
+        let mut e = engine(cfg(), m);
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 3, 60.0, 40.0, 60.0);
+        assert_eq!(e.provider().w("/batch"), 11);
+        e.provider_mut().fg = Some(30);
+        run_seconds(&mut e, &mut t, 1, 60.0, 40.0, 60.0);
+        assert_eq!(e.provider().w("/batch"), 100);
+    }
+
+    #[test]
+    fn a_group_that_cannot_be_written_is_handled_per_task() {
+        let mut m = placed("/app/fg", "/batch/job");
+        m.fail_weight = true;
+        let mut e = engine(cfg(), m);
+        let mut t = 0;
+        run_seconds(&mut e, &mut t, 5, 60.0, 40.0, 60.0);
+        assert_eq!(
+            e.provider().weight_calls.len(),
+            1,
+            "not retried every sample"
+        );
+        assert!(e.provider().by(10).nice > 0);
         e.restore_everything();
         assert_eq!(e.provider().by(10).nice, 0);
     }

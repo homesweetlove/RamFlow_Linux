@@ -79,6 +79,24 @@ impl Provider for Forced {
     fn set_autogroup_nice(&mut self, pid: i32, nice: i32) -> io::Result<()> {
         self.inner.set_autogroup_nice(pid, nice)
     }
+    fn cpu_cgroup(&self, pid: i32) -> Option<String> {
+        self.inner.cpu_cgroup(pid)
+    }
+    fn cgroup_id(&self, path: &str) -> Option<u64> {
+        self.inner.cgroup_id(path)
+    }
+    fn cgroup_members(&self, path: &str) -> Option<Vec<i32>> {
+        self.inner.cgroup_members(path)
+    }
+    fn cgroup_weight(&self, path: &str) -> Option<i32> {
+        self.inner.cgroup_weight(path)
+    }
+    fn set_cgroup_weight(&mut self, path: &str, weight: i32) -> io::Result<()> {
+        self.inner.set_cgroup_weight(path, weight)
+    }
+    fn min_cgroup_weight(&self) -> i32 {
+        self.inner.min_cgroup_weight()
+    }
     fn wait_ns(&self, pid: i32) -> Option<u64> {
         // Only the foreground's wait is made up; everything else is real.
         if Some(pid) == self.fg {
@@ -461,4 +479,102 @@ fn page_out_runs_against_a_real_process() {
     }
     // The target must survive and still be readable afterwards.
     assert!(Proc::new().process(hog.pid()).is_some());
+}
+
+/// Real control groups `<root>/rf-live-<pid>-<tag>/{app/fg,batch/job}`, removed on drop.
+struct Tree {
+    base: std::path::PathBuf,
+    rel: String,
+}
+
+impl Tree {
+    /// `None` when this machine does not let us use the CPU controller.
+    fn new(tag: &str) -> Option<Tree> {
+        let cg = Proc::new().cpu_cgroups()?;
+        let (mount, v2) = cg.mounted_at();
+        let rel = format!("/rf-live-{}-{tag}", std::process::id());
+        let base = mount.join(&rel[1..]);
+        let t = Tree { base, rel };
+        std::fs::create_dir_all(t.base.join("app/fg")).ok()?;
+        std::fs::create_dir_all(t.base.join("batch/job")).ok()?;
+        if v2 {
+            for d in [
+                mount.to_path_buf(),
+                t.base.clone(),
+                t.base.join("app"),
+                t.base.join("batch"),
+            ] {
+                std::fs::write(d.join("cgroup.subtree_control"), "+cpu").ok()?;
+            }
+        }
+        cg.weight(&t.path("/batch/job"))?;
+        Some(t)
+    }
+    fn path(&self, sub: &str) -> String {
+        format!("{}{sub}", self.rel)
+    }
+    fn put(&self, sub: &str, pid: i32) {
+        std::fs::write(
+            self.base.join(&sub[1..]).join("cgroup.procs"),
+            pid.to_string(),
+        )
+        .unwrap();
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        for d in ["app/fg", "app", "batch/job", "batch", ""] {
+            let p = self.base.join(d);
+            wait_until(Duration::from_secs(3), || {
+                std::fs::remove_dir(&p).is_ok() || !p.exists()
+            });
+        }
+    }
+}
+
+#[test]
+fn a_nested_control_group_is_lowered_where_the_paths_part_and_recovered_after_a_crash() {
+    need_live!();
+    let Some(tree) = Tree::new("cp") else {
+        eprintln!("skipped: the CPU controller cannot be used here");
+        return;
+    };
+    {
+        let fg = foreground();
+        let target = spawn_python_session(THREADED_SLEEPER);
+        wait_for_threads(target.pid(), 4);
+        tree.put("/app/fg", fg.pid());
+        tree.put("/batch/job", target.pid());
+        let cg = Proc::new().cpu_cgroups().unwrap();
+        let (batch, job) = (tree.path("/batch"), tree.path("/batch/job"));
+        let (batch0, job0) = (cg.weight(&batch).unwrap(), cg.weight(&job).unwrap());
+        let state = tmpdir("live-cg");
+        let cfg = cfg_for(&target.comm, &state);
+        assert_eq!(
+            LinuxProvider::new(&cfg).cpu_cgroup(target.pid()),
+            Some(job.clone())
+        );
+
+        let mut first = engine_for(&cfg, Some(fg.pid()));
+        let mut t = 0;
+        let ev = seconds(&mut first, &mut t, 3, 70.0, 70.0);
+        assert!(
+            ev.iter()
+                .any(|x| matches!(x, Event::CgroupYielded { path, .. } if *path == batch)),
+            "{ev:?}"
+        );
+        assert!(cg.weight(&batch).unwrap() < batch0 / 5);
+        assert_eq!(cg.weight(&job), Some(job0), "the inner group is left alone");
+        assert!(thread_nices(target.pid()).iter().all(|&n| n == 0));
+        seconds(&mut first, &mut t, 6, 70.0, 70.0);
+        let deep = cg.weight(&batch).unwrap();
+        drop(first); // crash
+        assert_eq!(cg.weight(&batch), Some(deep));
+
+        let mut second = engine_for(&cfg, Some(fg.pid()));
+        second.restore_everything();
+        assert_eq!(cg.weight(&batch), Some(batch0));
+        assert!(!state.join("journal").exists());
+    }
 }

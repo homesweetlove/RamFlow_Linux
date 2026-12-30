@@ -5,7 +5,9 @@
 
 use crate::config::Config;
 use crate::foreground::{pid_from_command, X11Foreground};
-use crate::proc::{cpu_percent, parse_pageout_ranges, CpuTimes, MemInfo, Proc, ProcessSample, Psi};
+use crate::proc::{
+    cpu_percent, parse_pageout_ranges, CpuCgroups, CpuTimes, MemInfo, Proc, ProcessSample, Psi,
+};
 use crate::sys;
 use std::io;
 
@@ -41,6 +43,29 @@ pub trait Provider {
     }
     /// Set the nice value of the whole session `pid` belongs to.
     fn set_autogroup_nice(&mut self, pid: i32, nice: i32) -> io::Result<()>;
+    /// The CPU control group the scheduler accounts `pid` in ("/a/b"), or `None` when it is
+    /// directly in the root, or when this cannot be determined.
+    fn cpu_cgroup(&self, _pid: i32) -> Option<String> {
+        None
+    }
+    /// Kernel id of a control group, or `None` when it does not exist.
+    fn cgroup_id(&self, _path: &str) -> Option<u64> {
+        None
+    }
+    /// All processes in the control group and below it; `None` when incomplete.
+    fn cgroup_members(&self, _path: &str) -> Option<Vec<i32>> {
+        None
+    }
+    fn cgroup_weight(&self, _path: &str) -> Option<i32> {
+        None
+    }
+    fn set_cgroup_weight(&mut self, _path: &str, _weight: i32) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// The smallest CPU weight the kernel accepts for a control group.
+    fn min_cgroup_weight(&self) -> i32 {
+        1
+    }
     /// Total time (ns) the process's threads spent runnable but waiting for a CPU.
     fn wait_ns(&self, pid: i32) -> Option<u64>;
     /// Ask the kernel to reclaim the process's idle anonymous memory. Returns bytes accepted.
@@ -58,6 +83,7 @@ pub struct LinuxProvider {
     prev_cpu: Option<CpuTimes>,
     fg: Option<ForegroundSource>,
     autogroup_on: bool,
+    cgroups: Option<CpuCgroups>,
 }
 
 impl LinuxProvider {
@@ -69,7 +95,9 @@ impl LinuxProvider {
             None => X11Foreground::detect(cfg.x_display.as_deref(), cfg.x_authority.as_deref())
                 .map(ForegroundSource::X11),
         };
+        let cgroups = proc.cpu_cgroups();
         LinuxProvider {
+            cgroups,
             proc,
             prev_cpu,
             fg,
@@ -181,6 +209,35 @@ impl Provider for LinuxProvider {
 
     fn cpu_cgroup_overrides_autogroup(&self, pid: i32) -> bool {
         self.proc.cpu_cgroup_overrides_autogroup(pid)
+    }
+
+    fn cpu_cgroup(&self, pid: i32) -> Option<String> {
+        self.cgroups
+            .as_ref()?
+            .scheduling_group(&self.proc.cgroup_membership(pid)?)
+    }
+
+    fn cgroup_id(&self, path: &str) -> Option<u64> {
+        self.cgroups.as_ref()?.id(path)
+    }
+
+    fn cgroup_members(&self, path: &str) -> Option<Vec<i32>> {
+        self.cgroups.as_ref()?.members(path)
+    }
+
+    fn cgroup_weight(&self, path: &str) -> Option<i32> {
+        self.cgroups.as_ref()?.weight(path)
+    }
+
+    fn set_cgroup_weight(&mut self, path: &str, weight: i32) -> io::Result<()> {
+        match &self.cgroups {
+            Some(c) => c.set_weight(path, weight),
+            None => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        }
+    }
+
+    fn min_cgroup_weight(&self) -> i32 {
+        self.cgroups.as_ref().map(|c| c.min_weight()).unwrap_or(1)
     }
 
     fn set_autogroup_nice(&mut self, pid: i32, nice: i32) -> io::Result<()> {
